@@ -1,0 +1,167 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>蘭陽溫溼度監測站</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.min.js"></script>
+<style>
+:root{color-scheme:light dark;--bg:#e9f0f1;--card:#fff;--ink:#123b43;--mute:#56747a;--line:#c5d6d9;--t:#c2452d;--h:#1769aa}
+@media(prefers-color-scheme:dark){:root{--bg:#0d2227;--card:#143138;--ink:#e3f0f1;--mute:#9bbabf;--line:#2b4f57;--t:#ff8a6b;--h:#6fc0ff}}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:960px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.6 "Noto Sans TC","Microsoft JhengHei",sans-serif}
+h1{margin:8px 0 0;font-size:1.8rem}h2{font-size:1.2rem;margin:32px 0 8px}
+p{margin:4px 0;color:var(--mute)}
+.station{display:grid;grid-template-columns:1.4fr 1fr 1fr;gap:8px;background:var(--card);border-left:6px solid var(--h);padding:12px 16px;margin:8px 0}
+.station.old{border-color:var(--t)}
+.big{font-size:2.4rem;font-weight:700;line-height:1.2;font-variant-numeric:tabular-nums}
+.t{color:var(--t)}.h{color:var(--h)}small{display:block;color:var(--mute)}
+.bar{display:flex;flex-wrap:wrap;gap:8px;align-items:end}
+input,select,button{font:inherit;color:var(--ink);background:var(--card);border:1px solid var(--line);border-radius:4px;padding:6px 10px}
+button{cursor:pointer}
+.box{background:var(--card);padding:8px;margin:8px 0;height:280px}
+.scroll{max-height:300px;overflow:auto;background:var(--card)}
+table{width:100%;border-collapse:collapse;text-align:right}
+td,th{padding:4px 10px;border-bottom:1px solid var(--line)}
+td:first-child,th:first-child{text-align:left}
+@media(max-width:520px){.station{grid-template-columns:1fr 1fr}.station>:first-child{grid-column:1/-1}}
+</style>
+</head>
+<body>
+<h1>蘭陽溫溼度監測站</h1>
+<p id="status">讀取中…</p>
+<div id="now"></div>
+
+<h2>歷史查詢</h2>
+<div class="bar">
+<label><small>地點</small><select id="ch"></select></label>
+<label><small>開始日期</small><input type="date" id="from"></label>
+<label><small>結束日期</small><input type="date" id="to"></label>
+<button id="go">查詢</button><button id="csv">下載 CSV</button>
+</div>
+<p id="summary">不選日期時，顯示最近 500 筆。</p>
+<div class="box"><canvas id="history"></canvas></div>
+<div class="scroll"><table><thead><tr><th>台灣時間</th><th>溫度 °C</th><th>溼度 %</th></tr></thead><tbody id="rows"></tbody></table></div>
+
+<h2>各地比較（各地最近 100 筆）</h2>
+<select id="metric"><option value="t">溫度</option><option value="h">溼度</option></select>
+<div class="box"><canvas id="compare"></canvas></div>
+
+<h2>Channel 管理</h2>
+<div class="bar">
+<input id="newId" inputmode="numeric" placeholder="Channel ID">
+<input id="newName" placeholder="地點名稱">
+<button id="add">新增</button>
+</div>
+<div id="list"></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const DEF=[{id:'726135',name:'宜蘭'},{id:'1079893',name:'三星'},{id:'1248765',name:'南澳'}];
+let channels=DEF,latest={},shown=[],charts={},seq=0;
+try{const s=JSON.parse(localStorage.getItem('channels'));if(s&&s.length)channels=s}catch(e){}
+const save=()=>{try{localStorage.setItem('channels',JSON.stringify(channels))}catch(e){}};
+const esc=s=>String(s).replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';');
+const tw=ms=>new Date(ms).toLocaleString('zh-TW',{timeZone:'Asia/Taipei',hour12:false});
+const fmt=v=>v==null?'--':v.toFixed(1);
+const num=(v,lo,hi)=>{const n=parseFloat(v);return n>=lo&&n<=hi?n:null};
+
+async function read(id,q){
+  const r=await fetch(`https://api.thingspeak.com/channels/${id}/feeds.json?${q}`);
+  if(!r.ok)throw Error('讀取失敗');
+  const d=await r.json();
+  if(!d.channel)throw Error('找不到或未公開');
+  const field=(re,def)=>[1,2,3,4,5,6,7,8].map(i=>'field'+i).find(k=>re.test(d.channel[k]||''))||def;
+  const T=field(/溫|temp/i,'field1'),H=field(/溼|濕|湿|hum/i,'field2');
+  return d.feeds.map(f=>({ms:Date.parse(f.created_at),t:num(f[T],-20,60),h:num(f[H],0,100)}));
+}
+
+// 體感溫度（無風估算）
+const feels=(t,h)=>t+0.33*(h/100*6.105*Math.exp(17.27*t/(237.7+t)))-4;
+
+async function overview(){
+  const list=[...channels];
+  const res=await Promise.allSettled(list.map(c=>read(c.id,'results=100')));
+  latest={};
+  $('now').innerHTML=list.map((c,i)=>{
+    const r=res[i];
+    if(r.status!=='fulfilled'||!r.value.length)return `<div class="station old"><b>${esc(c.name)}</b><span>${r.status==='rejected'?'讀取失敗：'+esc(r.reason.message):'連線成功，但這個 Channel 沒有回傳任何資料'}</span></div>`;
+    latest[c.id]={name:c.name,data:r.value};
+    const f=r.value.at(-1),old=Date.now()-f.ms>30*60000;
+    const feel=f.t!=null&&f.h!=null?`體感約 ${fmt(feels(f.t,f.h))} °C`:'';
+    return `<div class="station${old?' old':''}"><div><b>${esc(c.name)}</b><small>更新：${tw(f.ms)}</small><small>${old?'⚠ 超過 30 分鐘未更新':feel}</small></div>
+    <div><small>溫度</small><span class="big t">${fmt(f.t)}</span> °C</div><div><small>溼度</small><span class="big h">${fmt(f.h)}</span> %</div></div>`;
+  }).join('');
+  $('status').textContent='網頁讀取時間：'+tw(Date.now())+'（每分鐘自動更新）';
+  compare();
+}
+
+function draw(id,sets){
+  if(!window.Chart)return;
+  charts[id]?.destroy();
+  const ink=getComputedStyle(document.body).color;
+  Chart.defaults.color=ink;
+  charts[id]=new Chart($(id),{type:'line',data:{datasets:sets.map(s=>({...s,backgroundColor:s.borderColor,pointRadius:0,borderWidth:2}))},
+    options:{maintainAspectRatio:false,animation:false,interaction:{mode:'nearest',intersect:false},
+    scales:{x:{type:'linear',ticks:{maxTicksLimit:5,callback:v=>tw(v).slice(5,-3)}}},
+    plugins:{tooltip:{callbacks:{title:a=>tw(a[0].parsed.x)}}}}});
+}
+
+function compare(){
+  const k=$('metric').value,color=['#e0663f','#1f8ac0','#3a9d5d','#9566c9','#c49a1c'];
+  draw('compare',Object.values(latest).map((c,i)=>({label:c.name,borderColor:color[i%5],data:c.data.map(f=>({x:f.ms,y:f[k]}))})));
+}
+
+async function query(){
+  const a=$('from').value,b=$('to').value,c=channels.find(c=>c.id===$('ch').value),n=++seq;
+  if(a&&b&&a>b){$('summary').textContent='開始日期不能晚於結束日期。';return}
+  const utc=s=>encodeURIComponent(new Date(s+'+08:00').toISOString().slice(0,19).replace('T',' '));
+  let q=a||b?'results=8000':'results=500';
+  if(a)q+='&start='+utc(a+'T00:00:00');
+  if(b)q+='&end='+utc(b+'T23:59:59');
+  $('summary').textContent='查詢中…';
+  let data;
+  try{data=await read(c.id,q)}catch(e){if(n===seq){$('summary').textContent='查詢失敗，請檢查網路或 Channel ID。';data=[]}else return}
+  if(n!==seq)return;
+  shown=data;
+  const stat=(k,u)=>{const v=data.map(f=>f[k]).filter(x=>x!=null);return v.length?`最低 ${fmt(Math.min(...v))}、平均 ${fmt(v.reduce((s,x)=>s+x,0)/v.length)}、最高 ${fmt(Math.max(...v))} ${u}`:'無資料'};
+  $('summary').textContent=data.length?`共 ${data.length} 筆${data.length>=8000?'（已達單次上限，請縮短日期）':''}。溫度：${stat('t','°C')}。溼度：${stat('h','%')}。`:'這個條件查不到資料，請換日期。';
+  draw('history',[{label:'溫度 °C',borderColor:'#e0663f',data:data.map(f=>({x:f.ms,y:f.t}))},{label:'溼度 %',borderColor:'#1f8ac0',data:data.map(f=>({x:f.ms,y:f.h}))}]);
+  $('rows').innerHTML=data.slice(-200).reverse().map(f=>`<tr><td>${tw(f.ms)}</td><td>${fmt(f.t)}</td><td>${fmt(f.h)}</td></tr>`).join('');
+}
+
+function refresh(){
+  const cur=$('ch').value;
+  $('ch').innerHTML=channels.map(c=>`<option value="${c.id}">${esc(c.name)}</option>`).join('');
+  if(channels.some(c=>c.id===cur))$('ch').value=cur;
+  $('list').innerHTML=channels.map(c=>`<p>${esc(c.name)}（${c.id}） <button data-id="${c.id}">刪除</button></p>`).join('');
+  overview();
+}
+
+$('add').onclick=async()=>{
+  const id=$('newId').value.trim(),name=$('newName').value.trim();
+  if(!/^\d+$/.test(id)||!name)return alert('請輸入數字 ID 和地點名稱');
+  if(channels.some(c=>c.id===id))return alert('這個 Channel 已經存在');
+  try{await read(id,'results=1')}catch(e){return alert('無法讀取這個 Channel，請確認 ID 且為公開')}
+  channels=[...channels,{id,name}];save();$('newId').value=$('newName').value='';refresh();
+};
+$('list').onclick=e=>{
+  const id=e.target.dataset.id;
+  if(!id)return;
+  if(channels.length===1)return alert('至少要保留一個 Channel');
+  channels=channels.filter(c=>c.id!==id);save();refresh();query();
+};
+$('go').onclick=$('ch').onchange=query;
+$('metric').onchange=compare;
+$('csv').onclick=()=>{
+  if(!shown.length)return alert('目前沒有可下載的資料');
+  const text='\ufeff台灣時間,溫度,溼度\n'+shown.map(f=>`"${tw(f.ms)}",${f.t??''},${f.h??''}`).join('\n');
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([text],{type:'text/csv'}));
+  a.download='溫溼度資料.csv';a.click();
+};
+refresh();query();
+setInterval(overview,60000);
+</script>
+</body>
+</html>
